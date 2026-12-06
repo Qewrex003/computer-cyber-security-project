@@ -1,0 +1,97 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport"
+          content="width=device-width, initial-scale=1.0">
+
+    <title>Register | Communication LTD</title>
+</head>
+<body>
+
+{% with messages = get_flashed_messages(
+    with_categories=true
+) %}
+    {% for category, message in messages %}
+        <p role="status">{{ message }}</p>
+    {% endfor %}
+{% endwith %}
+
+{% if errors %}
+    <ul role="alert">
+        {% for error in errors %}
+            <li>{{ error }}</li>
+        {% endfor %}
+    </ul>
+{% endif %}
+
+    <h1>Create Account</h1>
+    <p>Register to Communication LTD</p>
+
+    <form action="{{ url_for('register') }}" method="POST">
+        <input
+            type="hidden"
+            name="csrf_token"
+            value="{{ csrf_token() }}"
+        >
+        <label for="username">Username:</label>
+        <input
+            type="text"
+            id="username"
+            name="username"
+            autocomplete="username"
+            maxlength="50"
+            required
+        >
+
+        <br><br>
+
+        <label for="email">Email:</label>
+        <input
+            type="email"
+            id="email"
+            name="email"
+            autocomplete="email"
+            required
+        >
+
+        <br><br>
+
+        <label for="password">Password:</label>
+        <input
+            type="password"
+            id="password"
+            name="password"
+            autocomplete="new-password"
+            required
+        >
+
+        <br><br>
+
+        <label for="confirm_password">
+            Confirm Password:
+        </label>
+        <input
+            type="password"
+            id="confirm_password"
+            name="confirm_password"
+            autocomplete="new-password"
+            required
+        >
+
+        <br><br>
+
+        <button type="submit">
+            Create Account
+        </button>
+
+    </form>
+
+    <p>
+        Already have an account?
+        Login
+    </p>
+
+</body>
+</html>
