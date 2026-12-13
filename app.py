@@ -1,10 +1,12 @@
 
 import os
 import re
-
+import json
+from datetime import datetime, timedelta, timezone
 import mysql.connector
 from dotenv import load_dotenv
 from flask import (
+    session,
     Flask,
     flash,
     redirect,
@@ -18,6 +20,9 @@ from db import get_db_connection
 from security.passwords import (
     hash_password,
     validate_password,
+    verify_password,
+    PBKDF2_ITERATIONS,
+    CONFIG_PATH,
 )
 
 load_dotenv()
@@ -30,6 +35,14 @@ if not app.config["SECRET_KEY"]:
 
 csrf = CSRFProtect(app)
 
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=(
+        os.getenv("FLASK_DEBUG") != "1"
+    ),
+    PERMANENT_SESSION_LIFETIME=timedelta(minutes=30),
+)
 
 @app.get("/")
 def home():
@@ -158,6 +171,170 @@ def register():
 
     flash("Account created successfully!", "success")
     return redirect(url_for("register"))
+
+
+ 
+LOCK_MINUTES = 15
+
+
+def login_failed():
+    return render_template(
+        "login.html",
+        errors=["Invalid username or password"]
+    ), 401
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+
+    if request.method == "GET":
+        return render_template("login.html", errors=[])
+
+    username = request.form.get("username", "").strip()
+    password = request.form.get("password", "")
+
+    # Basic input validation
+    if (
+        not username
+        or len(username) > 50
+        or not password
+        or len(password) > 1024
+    ):
+        return login_failed()
+
+    with open(CONFIG_PATH, encoding="utf-8") as file:
+        policy = json.load(file)
+
+    max_attempts = int(policy["max_login_attempts"])
+
+    connection = None
+    cursor = None
+
+    try:
+        connection = get_db_connection()
+        cursor = connection.cursor(dictionary=True)
+
+        # Find user and lock the row during authentication
+        cursor.execute("""
+            SELECT
+                id,
+                password_hash,
+                password_salt,
+                pbkdf2_iterations,
+                failed_login_attempts,
+                locked_until
+            FROM users
+            WHERE username = %s
+            FOR UPDATE
+        """, (username,))
+
+        user = cursor.fetchone()
+
+        # Prevent a large timing difference for unknown users
+        if user is None:
+            verify_password(
+                password,
+                b"\x00" * 32,
+                b"\x00" * 16,
+                PBKDF2_ITERATIONS
+            )
+            connection.rollback()
+            return login_failed()
+
+        # MySQL DATETIME values are stored as UTC here
+        now = datetime.now(timezone.utc).replace(
+            tzinfo=None
+        )
+
+        locked_until = user["locked_until"]
+
+        # Reject login during temporary lockout
+        if locked_until and locked_until > now:
+            connection.rollback()
+            return login_failed()
+
+        # Verify entered password
+        valid_password = verify_password(
+            password,
+            user["password_hash"],
+            user["password_salt"],
+            user["pbkdf2_iterations"]
+        )
+
+        if valid_password:
+
+            # Reset failed attempts
+            cursor.execute("""
+                UPDATE users
+                SET failed_login_attempts = 0,
+                    locked_until = NULL
+                WHERE id = %s
+            """, (user["id"],))
+
+            connection.commit()
+
+            # Start authenticated session
+            session.clear()
+            session.permanent = True
+            session["user_id"] = user["id"]
+
+            flash("Login successful!", "success")
+            return redirect(url_for("dashboard"))
+
+        # Incorrect password
+        attempts = user["failed_login_attempts"] or 0
+
+        if locked_until and locked_until <= now:
+            attempts = 0
+
+        attempts += 1
+        new_lock = None
+
+        if attempts >= max_attempts:
+            new_lock = now + timedelta(
+                minutes=LOCK_MINUTES
+            )
+
+        cursor.execute("""
+            UPDATE users
+            SET failed_login_attempts = %s,
+                locked_until = %s
+            WHERE id = %s
+        """, (attempts, new_lock, user["id"]))
+
+        connection.commit()
+        return login_failed()
+
+    except mysql.connector.Error:
+        if connection is not None:
+            connection.rollback()
+
+        return render_template(
+            "login.html",
+            errors=["Database temporarily unavailable"]
+        ), 503
+
+    finally:
+        if cursor is not None:
+            cursor.close()
+
+        if connection is not None:
+            connection.close()
+
+
+@app.get("/dashboard")
+def dashboard():
+    if "user_id" not in session:
+        return redirect(url_for("login"))
+
+    return render_template("dashboard.html")
+
+
+@app.post("/logout")
+def logout():
+    session.clear()
+    flash("You have logged out.", "success")
+    return redirect(url_for("login"))
 
 
 if __name__ == "__main__":

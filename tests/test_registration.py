@@ -164,3 +164,15 @@ def test_csrf_protection(monkeypatch):
 
     # No CSRF token provided
     assert response.status_code == 400
+
+
+def test_login_page():
+    client = app_module.app.test_client()
+
+    response = client.get("/login")
+
+    assert response.status_code == 200
+    assert b"Sign In" in response.data
+    assert b'name="username"' in response.data
+    assert b'name="password"' in response.data
+    assert b'name="csrf_token"' in response.data
