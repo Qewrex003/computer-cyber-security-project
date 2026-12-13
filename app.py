@@ -322,12 +322,142 @@ def login():
             connection.close()
 
 
+
 @app.get("/dashboard")
 def dashboard():
+
+    # Check authentication
     if "user_id" not in session:
         return redirect(url_for("login"))
 
-    return render_template("dashboard.html")
+    connection = None
+    cursor = None
+
+    try:
+        connection = get_db_connection()
+        cursor = connection.cursor(dictionary=True)
+
+        # Load last 20 customers
+        cursor.execute("""
+            SELECT id, full_name, email, phone
+            FROM customers
+            ORDER BY id DESC
+            LIMIT 20
+        """)
+
+        customers = cursor.fetchall()
+
+    except mysql.connector.Error:
+        return "Database temporarily unavailable", 503
+
+    finally:
+        if cursor is not None:
+            cursor.close()
+
+        if connection is not None:
+            connection.close()
+
+    return render_template(
+        "dashboard.html",
+        customers=customers
+    )
+
+
+@app.post("/customers")
+def add_customer():
+
+    # Only authenticated users can add customers
+    if "user_id" not in session:
+        return redirect(url_for("login"))
+
+    # Read input
+    full_name = request.form.get(
+        "full_name", ""
+    ).strip()
+
+    email = request.form.get(
+        "email", ""
+    ).strip().lower()
+
+    phone = request.form.get(
+        "phone", ""
+    ).strip()
+
+    # Validate customer name
+    if not 2 <= len(full_name) <= 150:
+        flash("Invalid customer name", "error")
+        return redirect(url_for("dashboard"))
+
+    # Validate optional email
+    if email and (
+        len(email) > 254
+        or not re.fullmatch(
+            r"[^@\s]+@[^@\s]+\.[^@\s]+",
+            email
+        )
+    ):
+        flash("Invalid email address", "error")
+        return redirect(url_for("dashboard"))
+
+    # Validate optional phone
+    if phone and (
+        len(phone) > 30
+        or not re.fullmatch(
+            r"[0-9+()\-\s]+",
+            phone
+        )
+    ):
+        flash("Invalid phone number", "error")
+        return redirect(url_for("dashboard"))
+
+    connection = None
+    cursor = None
+
+    try:
+        connection = get_db_connection()
+        cursor = connection.cursor()
+
+        query = """
+            INSERT INTO customers (
+                full_name,
+                email,
+                phone
+            )
+            VALUES (%s, %s, %s)
+        """
+
+        cursor.execute(
+            query,
+            (
+                full_name,
+                email or None,
+                phone or None
+            )
+        )
+
+        connection.commit()
+
+    except mysql.connector.Error:
+        if connection is not None:
+            connection.rollback()
+
+        flash("Could not add customer", "error")
+        return redirect(url_for("dashboard"))
+
+    finally:
+        if cursor is not None:
+            cursor.close()
+
+        if connection is not None:
+            connection.close()
+
+    flash(
+        f"Customer added: {full_name}",
+        "success"
+    )
+
+    return redirect(url_for("dashboard"))
+
 
 
 @app.post("/logout")

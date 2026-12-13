@@ -59,8 +59,90 @@
 
         <hr>
 
-        <h3>Management System</h3>
-        <p>Customer management will be available soon.</p>
+
+<h2>Customer Management</h2>
+
+<h3>Add New Customer</h3>
+
+<form action="{{ url_for('add_customer') }}"
+      method="POST">
+
+    <input
+        type="hidden"
+        name="csrf_token"
+        value="{{ csrf_token() }}"
+    >
+
+    <label for="full_name">Full Name:</label>
+    <input
+        type="text"
+        id="full_name"
+        name="full_name"
+        minlength="2"
+        maxlength="150"
+        required
+    >
+
+    <br><br>
+
+    <label for="email">Email:</label>
+    <input
+        type="email"
+        id="email"
+        name="email"
+        maxlength="254"
+    >
+
+    <br><br>
+
+    <label for="phone">Phone:</label>
+    <input
+        type="tel"
+        id="phone"
+        name="phone"
+        maxlength="30"
+    >
+
+    <br><br>
+
+    <button type="submit">
+        Add Customer
+    </button>
+
+</form>
+
+<hr>
+
+<h3>Recent Customers</h3>
+
+<table border="1" cellpadding="10">
+    <thead>
+        <tr>
+            <th>ID</th>
+            <th>Full Name</th>
+            <th>Email</th>
+            <th>Phone</th>
+        </tr>
+    </thead>
+
+    <tbody>
+        {% for customer in customers %}
+        <tr>
+            <td>{{ customer.id }}</td>
+            <td>{{ customer.full_name }}</td>
+            <td>{{ customer.email or '-' }}</td>
+            <td>{{ customer.phone or '-' }}</td>
+        </tr>
+        {% else %}
+        <tr>
+            <td colspan="4">
+                No customers found.
+            </td>
+        </tr>
+        {% endfor %}
+    </tbody>
+</table>
+
 
         <form action="{{ url_for('logout') }}"
               method="POST">
