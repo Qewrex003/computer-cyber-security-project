@@ -467,6 +467,210 @@ def logout():
     return redirect(url_for("login"))
 
 
+
+@app.route("/change-password", methods=["GET", "POST"])
+def change_password():
+
+    if "user_id" not in session:
+        return redirect(url_for("login"))
+
+    if request.method == "GET":
+        return render_template(
+            "change_password.html", errors=[]
+        )
+
+    current_password = request.form.get(
+        "current_password", ""
+    )
+    new_password = request.form.get(
+        "new_password", ""
+    )
+    confirm_password = request.form.get(
+        "confirm_password", ""
+    )
+
+    errors = []
+
+    if not current_password or len(current_password) > 1024:
+        errors.append("Invalid current password")
+
+    if new_password != confirm_password:
+        errors.append("New passwords do not match")
+
+    if not new_password or len(new_password) > 1024:
+        errors.append("Invalid new password")
+    else:
+        errors.extend(validate_password(new_password))
+
+    if errors:
+        return render_template(
+            "change_password.html", errors=errors
+        ), 400
+
+    with open(CONFIG_PATH, encoding="utf-8") as file:
+        policy = json.load(file)
+
+    history_limit = int(policy["password_history"])
+    user_id = session["user_id"]
+
+    connection = None
+    cursor = None
+
+    try:
+        connection = get_db_connection()
+        cursor = connection.cursor(dictionary=True)
+
+        # Lock the user row during password update
+        cursor.execute("""
+            SELECT id, password_hash, password_salt,
+                   pbkdf2_iterations
+            FROM users
+            WHERE id = %s
+            FOR UPDATE
+        """, (user_id,))
+
+        user = cursor.fetchone()
+
+        if user is None:
+            connection.rollback()
+            session.clear()
+            return redirect(url_for("login"))
+
+        # Verify current password
+        current_valid = verify_password(
+            current_password,
+            user["password_hash"],
+            user["password_salt"],
+            user["pbkdf2_iterations"]
+        )
+
+        if not current_valid:
+            connection.rollback()
+            return render_template(
+                "change_password.html",
+                errors=["Current password is incorrect"]
+            ), 401
+
+        # Reject reuse of current password
+        if verify_password(
+            new_password,
+            user["password_hash"],
+            user["password_salt"],
+            user["pbkdf2_iterations"]
+        ):
+            connection.rollback()
+            return render_template(
+                "change_password.html",
+                errors=["You cannot reuse a recent password"]
+            ), 409
+
+        # Check three previous passwords
+        cursor.execute("""
+            SELECT password_hash, password_salt,
+                   pbkdf2_iterations
+            FROM password_history
+            WHERE user_id = %s
+            ORDER BY id DESC
+            LIMIT %s
+        """, (user_id, history_limit))
+
+        previous_passwords = cursor.fetchall()
+
+        for previous in previous_passwords:
+            if verify_password(
+                new_password,
+                previous["password_hash"],
+                previous["password_salt"],
+                previous["pbkdf2_iterations"]
+            ):
+                connection.rollback()
+                return render_template(
+                    "change_password.html",
+                    errors=[
+                        "You cannot reuse a recent password"
+                    ]
+                ), 409
+
+        # Generate a new salt and hash
+        new_hash, new_salt, new_iterations = (
+            hash_password(new_password)
+        )
+
+        # Save old current password to history
+        cursor.execute("""
+            INSERT INTO password_history (
+                user_id, password_hash,
+                password_salt, pbkdf2_iterations
+            )
+            VALUES (%s, %s, %s, %s)
+        """, (
+            user_id,
+            user["password_hash"],
+            user["password_salt"],
+            user["pbkdf2_iterations"]
+        ))
+
+        # Update current password
+        cursor.execute("""
+            UPDATE users
+            SET password_hash = %s,
+                password_salt = %s,
+                pbkdf2_iterations = %s,
+                failed_login_attempts = 0,
+                locked_until = NULL
+            WHERE id = %s
+        """, (
+            new_hash,
+            new_salt,
+            new_iterations,
+            user_id
+        ))
+
+        # Keep only the last N password history records
+        cursor.execute("""
+            SELECT id
+            FROM password_history
+            WHERE user_id = %s
+            ORDER BY id DESC
+        """, (user_id,))
+
+        history_ids = [
+            record["id"] for record in cursor.fetchall()
+        ]
+
+        for old_id in history_ids[history_limit:]:
+            cursor.execute("""
+                DELETE FROM password_history
+                WHERE id = %s AND user_id = %s
+            """, (old_id, user_id))
+
+        # Save everything atomically
+        connection.commit()
+
+    except mysql.connector.Error:
+        if connection is not None:
+            connection.rollback()
+
+        return render_template(
+            "change_password.html",
+            errors=["Password update unavailable"]
+        ), 503
+
+    finally:
+        if cursor is not None:
+            cursor.close()
+
+        if connection is not None:
+            connection.close()
+
+    session.clear()
+    flash(
+        "Password changed. Please log in again.",
+        "success"
+    )
+    return redirect(url_for("login"))
+
+
 if __name__ == "__main__":
     app.run(
         host="127.0.0.1",
