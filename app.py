@@ -4,6 +4,8 @@ import re
 import json
 from datetime import datetime, timedelta, timezone
 import mysql.connector
+import secrets
+import hashlib
 from dotenv import load_dotenv
 from flask import (
     session,
@@ -668,6 +670,416 @@ def change_password():
         "Password changed. Please log in again.",
         "success"
     )
+    return redirect(url_for("login"))
+
+
+@app.route("/forgot-password", methods=["GET", "POST"])
+def forgot_password():
+
+    if request.method == "GET":
+        return render_template(
+            "forgot_password.html",
+            message=None,
+            error=None
+        )
+
+    email = request.form.get("email", "").strip().lower()
+
+    if (
+        len(email) > 254
+        or not re.fullmatch(
+            r"[^@\s]+@[^@\s]+\.[^@\s]+", email
+        )
+    ):
+        return render_template(
+            "forgot_password.html",
+            message=None,
+            error="Invalid email address"
+        ), 400
+
+    # Same response for existing and unknown accounts
+    generic_message = (
+        "If this email is registered, "
+        "a password reset link will be sent."
+    )
+
+    connection = None
+    cursor = None
+    reset_url = None
+
+    try:
+        connection = get_db_connection()
+        cursor = connection.cursor(dictionary=True)
+
+        # Lock the user row to serialize reset requests
+        cursor.execute("""
+            SELECT id
+            FROM users
+            WHERE email = %s
+            FOR UPDATE
+        """, (email,))
+
+        user = cursor.fetchone()
+
+        if user is not None:
+
+            user_id = user["id"]
+
+            # Allow at most one token per minute per account
+            cursor.execute("""
+                SELECT id
+                FROM password_reset_tokens
+                WHERE user_id = %s
+                  AND created_at >= NOW() - INTERVAL 60 SECOND
+                LIMIT 1
+            """, (user_id,))
+
+            recent_request = cursor.fetchone()
+
+            if recent_request is None:
+
+                # Generate a cryptographically secure token
+                token = secrets.token_urlsafe(32)
+
+                # Store only its SHA-256 digest
+                token_hash = hashlib.sha256(
+                    token.encode("utf-8")
+                ).digest()
+
+                now = datetime.now(timezone.utc).replace(
+                    tzinfo=None
+                )
+
+                expires_at = now + timedelta(minutes=15)
+
+                # Expire previously issued active tokens
+                cursor.execute("""
+                    UPDATE password_reset_tokens
+                    SET expires_at = %s
+                    WHERE user_id = %s
+                      AND used_at IS NULL
+                      AND expires_at > %s
+                """, (now, user_id, now))
+
+                cursor.execute("""
+                    INSERT INTO password_reset_tokens (
+                        user_id,
+                        token_hash,
+                        expires_at
+                    )
+                    VALUES (%s, %s, %s)
+                """, (
+                    user_id,
+                    token_hash,
+                    expires_at
+                ))
+
+                # Use a fixed base URL, not the request Host header
+                base_url = os.getenv(
+                    "APP_BASE_URL",
+                    "http://127.0.0.1:5000"
+                ).rstrip("/")
+
+                reset_url = (
+                    base_url + url_for(
+                        "reset_password",
+                        token=token
+                    )
+                )
+
+        connection.commit()
+
+    except mysql.connector.Error:
+        if connection is not None:
+            connection.rollback()
+
+        app.logger.exception("Password reset database error")
+
+    finally:
+        if cursor is not None:
+            cursor.close()
+
+        if connection is not None:
+            connection.close()
+
+    # Development-only delivery simulation.
+    # Never log reset tokens in production.
+    if reset_url is not None:
+        if os.getenv("FLASK_DEBUG") == "1":
+            print("\n[LOCAL DEV] Password reset link:")
+            print(reset_url)
+            print()
+
+    return render_template(
+        "forgot_password.html",
+        message=generic_message,
+        error=None
+    )
+
+
+@app.route(
+    "/reset-password/<token>",
+    methods=["GET", "POST"]
+)
+def reset_password(token):
+
+    # Token from secrets.token_urlsafe(32):
+    # 43 URL-safe characters
+    if not re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
+        return "Invalid password reset link", 400
+
+    token_hash = hashlib.sha256(
+        token.encode("utf-8")
+    ).digest()
+
+    now = datetime.now(timezone.utc).replace(
+        tzinfo=None
+    )
+
+    if request.method == "POST":
+
+        new_password = request.form.get(
+            "new_password", ""
+        )
+
+        confirm_password = request.form.get(
+            "confirm_password", ""
+        )
+
+        errors = []
+
+        if new_password != confirm_password:
+            errors.append("Passwords do not match")
+
+        if not new_password or len(new_password) > 1024:
+            errors.append("Invalid password length")
+        else:
+            errors.extend(validate_password(new_password))
+
+        if errors:
+            return render_template(
+                "reset_password.html",
+                token=token,
+                errors=errors
+            ), 400
+
+    with open(CONFIG_PATH, encoding="utf-8") as file:
+        policy = json.load(file)
+
+    history_limit = int(policy["password_history"])
+
+    connection = None
+    cursor = None
+
+    try:
+        connection = get_db_connection()
+        cursor = connection.cursor(dictionary=True)
+
+        # Find reset token by its hash
+        cursor.execute("""
+            SELECT user_id, expires_at, used_at
+            FROM password_reset_tokens
+            WHERE token_hash = %s
+        """, (token_hash,))
+
+        reset_record = cursor.fetchone()
+
+        if reset_record is None:
+            return "Invalid password reset link", 400
+
+        if (
+            reset_record["used_at"] is not None
+            or reset_record["expires_at"] <= now
+        ):
+            return "Password reset link expired or used", 410
+
+        # GET: show reset form
+        if request.method == "GET":
+            return render_template(
+                "reset_password.html",
+                token=token,
+                errors=[]
+            )
+
+        user_id = reset_record["user_id"]
+
+        # Lock the user row first
+        cursor.execute("""
+            SELECT id, password_hash, password_salt,
+                   pbkdf2_iterations
+            FROM users
+            WHERE id = %s
+            FOR UPDATE
+        """, (user_id,))
+
+        user = cursor.fetchone()
+
+        if user is None:
+            connection.rollback()
+            return "Invalid password reset link", 400
+
+        # Lock and recheck token within transaction
+        cursor.execute("""
+            SELECT id, expires_at, used_at
+            FROM password_reset_tokens
+            WHERE token_hash = %s
+              AND user_id = %s
+            FOR UPDATE
+        """, (token_hash, user_id))
+
+        locked_token = cursor.fetchone()
+
+        now = datetime.now(timezone.utc).replace(
+            tzinfo=None
+        )
+
+        if (
+            locked_token is None
+            or locked_token["used_at"] is not None
+            or locked_token["expires_at"] <= now
+        ):
+            connection.rollback()
+            return "Password reset link expired or used", 410
+
+        # Check current password
+        if verify_password(
+            new_password,
+            user["password_hash"],
+            user["password_salt"],
+            user["pbkdf2_iterations"]
+        ):
+            connection.rollback()
+            return render_template(
+                "reset_password.html",
+                token=token,
+                errors=["You cannot reuse a recent password"]
+            ), 409
+
+        # Check password history
+        cursor.execute("""
+            SELECT password_hash, password_salt,
+                   pbkdf2_iterations
+            FROM password_history
+            WHERE user_id = %s
+            ORDER BY id DESC
+            LIMIT %s
+        """, (user_id, history_limit))
+
+        history = cursor.fetchall()
+
+        for old_password in history:
+            if verify_password(
+                new_password,
+                old_password["password_hash"],
+                old_password["password_salt"],
+                old_password["pbkdf2_iterations"]
+            ):
+                connection.rollback()
+                return render_template(
+                    "reset_password.html",
+                    token=token,
+                    errors=["You cannot reuse a recent password"]
+                ), 409
+
+        # Generate a new PBKDF2 hash with a fresh salt
+        new_hash, new_salt, iterations = hash_password(
+            new_password
+        )
+
+        # Archive current password
+        cursor.execute("""
+            INSERT INTO password_history (
+                user_id, password_hash,
+                password_salt, pbkdf2_iterations
+            )
+            VALUES (%s, %s, %s, %s)
+        """, (
+            user_id,
+            user["password_hash"],
+            user["password_salt"],
+            user["pbkdf2_iterations"]
+        ))
+
+        # Update user's password
+        cursor.execute("""
+            UPDATE users
+            SET password_hash = %s,
+                password_salt = %s,
+                pbkdf2_iterations = %s,
+                failed_login_attempts = 0,
+                locked_until = NULL
+            WHERE id = %s
+        """, (
+            new_hash,
+            new_salt,
+            iterations,
+            user_id
+        ))
+
+        # Keep only the last three password records
+        cursor.execute("""
+            SELECT id
+            FROM password_history
+            WHERE user_id = %s
+            ORDER BY id DESC
+        """, (user_id,))
+
+        history_ids = [
+            row["id"] for row in cursor.fetchall()
+        ]
+
+        for old_id in history_ids[history_limit:]:
+            cursor.execute("""
+                DELETE FROM password_history
+                WHERE id = %s AND user_id = %s
+            """, (old_id, user_id))
+
+        # Mark this token as used
+        cursor.execute("""
+            UPDATE password_reset_tokens
+            SET used_at = %s
+            WHERE id = %s
+        """, (now, locked_token["id"]))
+
+        # Expire any other active reset tokens
+        cursor.execute("""
+            UPDATE password_reset_tokens
+            SET expires_at = %s
+            WHERE user_id = %s
+              AND id <> %s
+              AND used_at IS NULL
+              AND expires_at > %s
+        """, (
+            now,
+            user_id,
+            locked_token["id"],
+            now
+        ))
+
+        # Save everything in one transaction
+        connection.commit()
+
+    except mysql.connector.Error:
+        if connection is not None:
+            connection.rollback()
+
+        app.logger.exception("Password reset failed")
+        return "Password reset temporarily unavailable", 503
+
+    finally:
+        if cursor is not None:
+            cursor.close()
+
+        if connection is not None:
+            connection.close()
+
+    session.clear()
+
+    flash(
+        "Password reset successful. Please log in.",
+        "success"
+    )
+
     return redirect(url_for("login"))
 
 
